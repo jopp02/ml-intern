@@ -1,0 +1,206 @@
+cat << 'SETUP_EOF' > setup_ems.sh
+#!/usr/bin/env bash
+set -e
+
+BASE_DIR="ems-python"
+mkdir -p "$BASE_DIR/src"
+
+echo "Creazione file in $BASE_DIR/..."
+
+# 1. Configurazione Mosquitto
+cat << 'EOF' > "$BASE_DIR/mosquitto.conf"
+listener 1883
+allow_anonymous true
+EOF
+
+# 2. Variabili d'ambiente
+cat << 'EOF' > "$BASE_DIR/.env"
+MQTT_HOST=localhost
+MQTT_PORT=1883
+INFLUX_URL=http://localhost:8086
+INFLUX_TOKEN=my-super-secret-auth-token
+INFLUX_ORG=ems_org
+INFLUX_BUCKET=energy_metrics
+EOF
+
+# 3. Dipendenze Python
+cat << 'EOF' > "$BASE_DIR/requirements.txt"
+paho-mqtt>=2.0.0
+influxdb-client>=1.40.0
+python-dotenv>=1.0.0
+EOF
+
+# 4. Docker Compose
+cat << 'EOF' > "$BASE_DIR/docker-compose.yml"
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: ems-mosquitto
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf
+    restart: unless-stopped
+
+  influxdb:
+    image: influxdb:2.7
+    container_name: ems-influxdb
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+    environment:
+      - DOCKER_INFLUXDB_INIT_MODE=setup
+      - DOCKER_INFLUXDB_INIT_USERNAME=admin
+      - DOCKER_INFLUXDB_INIT_PASSWORD=password_sicura_123
+      - DOCKER_INFLUXDB_INIT_ORG=ems_org
+      - DOCKER_INFLUXDB_INIT_BUCKET=energy_metrics
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=my-super-secret-auth-token
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ems-grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - influxdb
+    restart: unless-stopped
+
+volumes:
+  influxdb_data:
+  grafana_data:
+EOF
+
+# 5. Collector Python (MQTT -> InfluxDB + regola Peak Shaving)
+cat << 'EOF' > "$BASE_DIR/src/collector.py"
+import json
+import logging
+import os
+from datetime import datetime, timezone
+
+import paho.mqtt.client as mqtt
+from dotenv import load_dotenv
+from influxdb_client import InfluxDBClient, Point
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+MQTT_HOST = os.getenv("MQTT_HOST", "localhost")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+TOPIC_TELEMETRY = "energy/+/telemetry"
+
+INFLUX_URL = os.getenv("INFLUX_URL", "http://localhost:8086")
+INFLUX_TOKEN = os.getenv("INFLUX_TOKEN", "my-super-secret-auth-token")
+INFLUX_ORG = os.getenv("INFLUX_ORG", "ems_org")
+INFLUX_BUCKET = os.getenv("INFLUX_BUCKET", "energy_metrics")
+
+MAX_POWER_W = 2800.0
+RESTORE_POWER_W = 1800.0
+NON_CRITICAL_RELAY_TOPIC = "energy/boiler/command"
+
+influx_client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+write_api = influx_client.write_api(write_options=SYNCHRONOUS)
+
+relay_shedded = False
+
+
+def apply_energy_rules(client: mqtt.Client, device_id: str, power_w: float):
+    global relay_shedded
+    if device_id != "main_meter":
+        return
+
+    if power_w > MAX_POWER_W and not relay_shedded:
+        logging.warning(f"Picco rilevato ({power_w:.1f} W). Distacco carico non critico...")
+        client.publish(NON_CRITICAL_RELAY_TOPIC, json.dumps({"state": "OFF", "reason": "peak_shaving"}))
+        relay_shedded = True
+    elif power_w < RESTORE_POWER_W and relay_shedded:
+        logging.info(f"Carico rientrato ({power_w:.1f} W). Riattivazione carico non critico.")
+        client.publish(NON_CRITICAL_RELAY_TOPIC, json.dumps({"state": "ON", "reason": "restore"}))
+        relay_shedded = False
+
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    logging.info(f"Connesso al broker MQTT (codice: {reason_code})")
+    client.subscribe(TOPIC_TELEMETRY)
+
+
+def on_message(client, userdata, msg):
+    try:
+        device_id = msg.topic.split("/")[1]
+        payload = json.loads(msg.payload.decode("utf-8"))
+
+        power_w = float(payload["power_w"])
+        voltage_v = float(payload.get("voltage_v", 230.0))
+        energy_kwh = float(payload.get("energy_kwh", 0.0))
+
+        point = (
+            Point("power_reading")
+            .tag("device_id", device_id)
+            .field("power_w", power_w)
+            .field("voltage_v", voltage_v)
+            .field("energy_kwh", energy_kwh)
+            .time(datetime.now(timezone.utc))
+        )
+        write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=point)
+        logging.info(f"Salvato [{device_id}]: {power_w:.1f} W | {energy_kwh:.3f} kWh")
+
+        apply_energy_rules(client, device_id, power_w)
+    except (KeyError, ValueError, json.JSONDecodeError) as e:
+        logging.error(f"Payload non valido su {msg.topic}: {e}")
+    except Exception as e:
+        logging.error(f"Errore imprevisto: {e}")
+
+
+def main():
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    mqtt_client.on_connect = on_connect
+    mqtt_client.on_message = on_message
+
+    mqtt_client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
+    try:
+        mqtt_client.loop_forever()
+    except KeyboardInterrupt:
+        logging.info("Arresto del servizio...")
+    finally:
+        influx_client.close()
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+# 6. Simulatore di contatore per test
+cat << 'EOF' > "$BASE_DIR/src/simulator.py"
+import json
+import random
+import time
+import paho.mqtt.client as mqtt
+
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+client.connect("localhost", 1883, 60)
+
+total_kwh = 120.50
+
+while True:
+    power_w = random.choice([450, 900, 1400, 2100, 3100]) + random.uniform(-50, 50)
+    total_kwh += (power_w / 1000.0) * (5 / 3600.0)
+
+    payload = {
+        "power_w": round(power_w, 1),
+        "voltage_v": round(random.uniform(227, 233), 1),
+        "energy_kwh": round(total_kwh, 4),
+    }
+    client.publish("energy/main_meter/telemetry", json.dumps(payload))
+    print(f"Inviato: {payload}")
+    time.sleep(5)
+EOF
+
+echo "Fatto! Progetto creato in ./$BASE_DIR"
+SETUP_EOF
+
+chmod +x setup_ems.sh
+./setup_ems.sh
